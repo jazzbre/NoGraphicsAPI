@@ -346,6 +346,7 @@ namespace gpu {
             ID3D12Resource* resource = nullptr;
             void* mapped = nullptr;
             uint64 size = 0;
+            uint64 allocated_size = 0;
             uint32 shader_descriptor_index = 0; // SRV slot; the UAV is the next slot.
 
             byte* shadow = nullptr;     // Descriptor heaps only.
@@ -520,6 +521,7 @@ namespace gpu {
         Swapchain* swapchain = nullptr;
         Swapchain* acquired_swapchain = nullptr;
 
+        DeviceMemoryStats memory_stats{};
         DeviceCaps caps{};
         char device_name[128]{};
         bool format_supported[format_count]{};
@@ -910,6 +912,30 @@ namespace gpu {
         delete device;
     }
 
+    DeviceMemoryStats get_device_memory_stats(const Device* device) noexcept
+    {
+        assert(device);
+        AcquireSRWLockShared(&device->resource_lock);
+        DeviceMemoryStats result = device->memory_stats;
+        ReleaseSRWLockShared(&device->resource_lock);
+        result.allocations_available = true;
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+        result.local_available = SUCCEEDED(device->adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local));
+        if (result.local_available)
+        {
+            result.local_usage = local.CurrentUsage;
+            result.local_budget = local.Budget;
+        }
+        DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal{};
+        result.nonlocal_available = SUCCEEDED(device->adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal));
+        if (result.nonlocal_available)
+        {
+            result.nonlocal_usage = nonlocal.CurrentUsage;
+            result.nonlocal_budget = nonlocal.Budget;
+        }
+        return result;
+    }
+
     const DeviceCaps& get_device_caps(const Device* device) noexcept
     {
         assert(device && "get_device_caps called with a null device");
@@ -1067,6 +1093,16 @@ namespace gpu {
             }
 #endif
             require_hr(create_result);
+            record->allocated_size = device.device->GetResourceAllocationInfo2(0, 1, &resource_desc, nullptr).SizeInBytes;
+            AcquireSRWLockExclusive(&device.resource_lock);
+            switch (memory)
+            {
+            case MemoryType::gpu_only: device.memory_stats.buffer_bytes += record->allocated_size; break;
+            case MemoryType::cpu_visible: device.memory_stats.upload_bytes += record->allocated_size; break;
+            case MemoryType::readback: device.memory_stats.readback_bytes += record->allocated_size; break;
+            default: break;
+            }
+            ReleaseSRWLockExclusive(&device.resource_lock);
             if (heap_type != D3D12_HEAP_TYPE_DEFAULT)
             {
                 const D3D12_RANGE read_range{};
@@ -1185,6 +1221,15 @@ namespace gpu {
         if (record->mapped)
             record->resource->Unmap(0, nullptr);
         release(record->resource);
+        AcquireSRWLockExclusive(&device->resource_lock);
+        switch (record->memory)
+        {
+        case MemoryType::gpu_only: device->memory_stats.buffer_bytes -= record->allocated_size; break;
+        case MemoryType::cpu_visible: device->memory_stats.upload_bytes -= record->allocated_size; break;
+        case MemoryType::readback: device->memory_stats.readback_bytes -= record->allocated_size; break;
+        default: break;
+        }
+        ReleaseSRWLockExclusive(&device->resource_lock);
         free(record->shadow);
         delete record;
     }
@@ -1248,6 +1293,9 @@ namespace gpu {
         };
         TextureHeapOwner* owner = new TextureHeapOwner{ .state = device };
         require_hr(device->device->CreateHeap(&desc, IID_PPV_ARGS(&owner->heap)));
+        AcquireSRWLockExclusive(&device->resource_lock);
+        device->memory_stats.texture_bytes += desc.SizeInBytes;
+        ReleaseSRWLockExclusive(&device->resource_lock);
         return { .size = byte_count, .owner = owner };
     }
 
@@ -1260,7 +1308,11 @@ namespace gpu {
         }
         TextureHeapOwner* owner = const_cast<TextureHeapOwner*>(heap.owner);
         assert(owner->state && owner->heap && "destroy_texture_heap requires a live heap");
+        const uint64 allocated_size = owner->heap->GetDesc().SizeInBytes;
         release(owner->heap);
+        AcquireSRWLockExclusive(&owner->state->resource_lock);
+        owner->state->memory_stats.texture_bytes -= allocated_size;
+        ReleaseSRWLockExclusive(&owner->state->resource_lock);
         delete owner;
     }
 
@@ -2032,6 +2084,9 @@ namespace gpu {
                 detail::TextureCopyScratch* scratch = context->texture_copy_scratch;
                 context->texture_copy_scratch = scratch->next;
                 release(scratch->resource);
+                AcquireSRWLockExclusive(&pool->state->resource_lock);
+                pool->state->memory_stats.scratch_bytes -= scratch->size;
+                ReleaseSRWLockExclusive(&pool->state->resource_lock);
                 delete scratch;
             }
             release(context->timestamp_heap);
@@ -2198,6 +2253,9 @@ namespace gpu {
             ));
             // Previously recorded copies retain their scratch resources until the command context is destroyed.
             commands.context->texture_copy_scratch = scratch;
+            AcquireSRWLockExclusive(&commands.state->resource_lock);
+            commands.state->memory_stats.scratch_bytes += scratch->size;
+            ReleaseSRWLockExclusive(&commands.state->resource_lock);
             return scratch->resource;
         }
 

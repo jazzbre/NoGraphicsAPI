@@ -425,6 +425,23 @@ constexpr Access operator|(Access lhs, Access rhs) noexcept
     return static_cast<Access>(static_cast<uint64>(lhs) | static_cast<uint64>(rhs));
 }
 
+// Tracked heap allocations exclude swapchain images, descriptors and driver-owned objects.
+struct DeviceMemoryStats
+{
+    uint64 texture_bytes = 0;
+    uint64 buffer_bytes = 0;
+    uint64 upload_bytes = 0;
+    uint64 readback_bytes = 0;
+    uint64 scratch_bytes = 0;
+    uint64 local_usage = 0;
+    uint64 local_budget = 0;
+    uint64 nonlocal_usage = 0;
+    uint64 nonlocal_budget = 0;
+    bool allocations_available = false;
+    bool local_available = false;
+    bool nonlocal_available = false;
+};
+
 struct DeviceCaps
 {
     const char* device_name = nullptr;
@@ -675,6 +692,8 @@ constexpr RenderingFlags operator|(RenderingFlags lhs, RenderingFlags rhs) noexc
 [[nodiscard]] DeviceInit create_device(const DeviceDesc& desc = {}) noexcept;
 void destroy_device(Device* device) noexcept;
 [[nodiscard]] const DeviceCaps& get_device_caps(const Device* device) noexcept;
+// D3D12 reports tracked heaps and DXGI process budgets; unavailable measurements have their availability flag cleared.
+[[nodiscard]] DeviceMemoryStats get_device_memory_stats(const Device* device) noexcept;
 [[nodiscard]] bool supports_texture_format(const Device* device, Format format, TextureUsage usage) noexcept;
 [[nodiscard]] uint32x2 get_drawable_extent(Device* device) noexcept;
 
