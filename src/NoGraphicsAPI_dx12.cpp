@@ -64,6 +64,27 @@ namespace gpu {
         void drain_debug_messages(ID3D12InfoQueue* info_queue) noexcept;
 
         thread_local ID3D12InfoQueue* active_info_queue = nullptr;
+        thread_local Device* diagnostic_device = nullptr;
+        thread_local DeviceDiagnostics device_diagnostics{};
+        thread_local double diagnostic_tick_milliseconds = 0;
+
+        int64 begin_diagnostic_sample(Device* device) noexcept
+        {
+            if (diagnostic_device != device)
+            {
+                return 0;
+            }
+            LARGE_INTEGER counter;
+            QueryPerformanceCounter(&counter);
+            return counter.QuadPart;
+        }
+
+        double diagnostic_elapsed_milliseconds(int64 start) noexcept
+        {
+            LARGE_INTEGER counter;
+            QueryPerformanceCounter(&counter);
+            return (counter.QuadPart - start) * diagnostic_tick_milliseconds;
+        }
 
         void require_hr(HRESULT result) noexcept
         {
@@ -936,6 +957,40 @@ namespace gpu {
         return result;
     }
 
+    void set_device_diagnostics_enabled(Device* device, bool enabled) noexcept
+    {
+        diagnostic_device = enabled ? device : nullptr;
+        if (enabled)
+        {
+            LARGE_INTEGER frequency;
+            QueryPerformanceFrequency(&frequency);
+            diagnostic_tick_milliseconds = 1000.0 / frequency.QuadPart;
+            device_diagnostics = {};
+            device_diagnostics.available = true;
+        }
+    }
+
+    DeviceDiagnostics get_device_diagnostics(Device* device) noexcept
+    {
+        if (!device || diagnostic_device != device)
+        {
+            return {};
+        }
+        if (device->swapchain)
+        {
+            device_diagnostics.swapchain_width = device->swapchain->extent.x;
+            device_diagnostics.swapchain_height = device->swapchain->extent.y;
+            device_diagnostics.swapchain_image_count = device->swapchain->image_count;
+            device_diagnostics.swapchain_image_index = device->swapchain->image_index;
+        }
+        if (device->info_queue)
+        {
+            device_diagnostics.validation_message_count += device->info_queue->GetNumStoredMessages();
+            drain_debug_messages(device->info_queue);
+        }
+        return device_diagnostics;
+    }
+
     const DeviceCaps& get_device_caps(const Device* device) noexcept
     {
         assert(device && "get_device_caps called with a null device");
@@ -1001,14 +1056,26 @@ namespace gpu {
     void wait_timeline(TimelinePoint point) noexcept
     {
         assert(point.semaphore && point.semaphore->fence && "wait_timeline received an invalid timeline point");
-        if (point.semaphore->fence->GetCompletedValue() >= point.value)
+        const uint64 completed_value = point.semaphore->fence->GetCompletedValue();
+        if (completed_value >= point.value)
+        {
             return;
+        }
+        const int64 diagnostic_start = begin_diagnostic_sample(point.semaphore->state);
         require_hr(point.semaphore->fence->SetEventOnCompletion(point.value, nullptr));
+        if (diagnostic_start)
+        {
+            device_diagnostics.timeline_wait_ms += diagnostic_elapsed_milliseconds(diagnostic_start);
+            ++device_diagnostics.timeline_wait_count;
+            device_diagnostics.last_wait_target = point.value;
+            device_diagnostics.last_wait_completed = completed_value;
+        }
     }
 
     void wait_idle(Device* device) noexcept
     {
         assert(device && "wait_idle called with a null device");
+        const int64 diagnostic_start = begin_diagnostic_sample(device);
         for (uint32 index = 0; index < device->caps.queue_count; ++index)
         {
             Queue& queue = device->queues[index];
@@ -1018,6 +1085,11 @@ namespace gpu {
         {
             Queue& queue = device->queues[index];
             require_hr(queue.idle_fence->SetEventOnCompletion(queue.idle_value, nullptr));
+        }
+        if (diagnostic_start)
+        {
+            device_diagnostics.idle_wait_ms += diagnostic_elapsed_milliseconds(diagnostic_start);
+            ++device_diagnostics.idle_wait_count;
         }
     }
 
@@ -1334,6 +1406,15 @@ namespace gpu {
         const FormatMapping formats = map_format(desc.format);
         assert(formats.resource != DXGI_FORMAT_UNKNOWN && "texture format is not supported by the D3D12 backend");
         const D3D12_RESOURCE_DESC1 resource_desc = make_texture_desc(desc, formats);
+
+        // Placed resources inherit their heap's residency priority, including render targets and UAVs.
+        if ((resource_desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0 ||
+            (resource_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && (resource_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0))
+        {
+            ID3D12Pageable* frequently_written_heap = heap.owner->heap;
+            const D3D12_RESIDENCY_PRIORITY priority = D3D12_RESIDENCY_PRIORITY_HIGH;
+            require_hr(device->device->SetResidencyPriority(1, &frequently_written_heap, &priority));
+        }
 
         Texture* texture = new Texture{ .state = device, .desc = desc, .formats = formats };
         require_hr(device->device->CreatePlacedResource2(
@@ -1686,8 +1767,17 @@ namespace gpu {
         if (extent.x != swapchain.extent.x || extent.y != swapchain.extent.y)
         {
             wait_idle(device);
-            if (recreate_swapchain(swapchain) != Error::none || swapchain.extent.x == 0)
+            const int64 diagnostic_start = begin_diagnostic_sample(device);
+            const Error resize_result = recreate_swapchain(swapchain);
+            if (diagnostic_start)
+            {
+                device_diagnostics.swapchain_resize_ms += diagnostic_elapsed_milliseconds(diagnostic_start);
+                ++device_diagnostics.swapchain_resize_count;
+            }
+            if (resize_result != Error::none || swapchain.extent.x == 0)
+            {
                 return {};
+            }
         }
         swapchain.image_index = swapchain.swapchain->GetCurrentBackBufferIndex();
         device->acquired_swapchain = &swapchain;
@@ -2740,6 +2830,12 @@ namespace gpu {
     void submit(Device* device, const SubmitDesc& desc, uint32 queue_index) noexcept
     {
         assert(device && queue_index < device->caps.queue_count && desc.completion.semaphore);
+        const int64 diagnostic_start = begin_diagnostic_sample(device);
+        if (diagnostic_start)
+        {
+            device_diagnostics.last_submit_target = desc.completion.value;
+            device_diagnostics.last_submit_completed = desc.completion.semaphore->fence->GetCompletedValue();
+        }
         Queue& queue = device->queues[queue_index];
         if (queue.submit_capacity < desc.commands.size)
         {
@@ -2759,6 +2855,11 @@ namespace gpu {
         if (desc.commands.size)
             queue.queue->ExecuteCommandLists(static_cast<uint32>(desc.commands.size), queue.submit_lists);
         require_hr(queue.queue->Signal(desc.completion.semaphore->fence, desc.completion.value));
+        if (diagnostic_start)
+        {
+            device_diagnostics.queue_submit_ms += diagnostic_elapsed_milliseconds(diagnostic_start);
+            ++device_diagnostics.queue_submit_count;
+        }
     }
 
     void submit_and_present(Device* device, const SubmitDesc& desc) noexcept
@@ -2767,7 +2868,17 @@ namespace gpu {
         submit(device, desc, 0);
         Swapchain* present = device->acquired_swapchain;
         if (present && present->swapchain)
-            assert_hr(present->swapchain->Present(1, 0));
+        {
+            const int64 diagnostic_start = begin_diagnostic_sample(device);
+            const HRESULT result = present->swapchain->Present(1, 0);
+            if (diagnostic_start)
+            {
+                device_diagnostics.present_ms += diagnostic_elapsed_milliseconds(diagnostic_start);
+                ++device_diagnostics.present_count;
+                device_diagnostics.present_result = static_cast<int32>(result);
+            }
+            assert_hr(result);
+        }
         device->acquired_swapchain = nullptr;
     }
 

@@ -442,6 +442,31 @@ struct DeviceMemoryStats
     bool nonlocal_available = false;
 };
 
+struct DeviceDiagnostics
+{
+    double timeline_wait_ms = 0;
+    double idle_wait_ms = 0;
+    double swapchain_resize_ms = 0;
+    double queue_submit_ms = 0;
+    double present_ms = 0;
+    uint64 timeline_wait_count = 0;
+    uint64 idle_wait_count = 0;
+    uint64 swapchain_resize_count = 0;
+    uint64 queue_submit_count = 0;
+    uint64 present_count = 0;
+    uint64 validation_message_count = 0;
+    uint64 last_wait_target = 0;
+    uint64 last_wait_completed = 0;
+    uint64 last_submit_target = 0;
+    uint64 last_submit_completed = 0;
+    uint32 swapchain_width = 0;
+    uint32 swapchain_height = 0;
+    uint32 swapchain_image_count = 0;
+    uint32 swapchain_image_index = 0;
+    int32 present_result = 0;
+    bool available = false;
+};
+
 struct DeviceCaps
 {
     const char* device_name = nullptr;
@@ -694,6 +719,10 @@ void destroy_device(Device* device) noexcept;
 [[nodiscard]] const DeviceCaps& get_device_caps(const Device* device) noexcept;
 // D3D12 reports tracked heaps and DXGI process budgets; unavailable measurements have their availability flag cleared.
 [[nodiscard]] DeviceMemoryStats get_device_memory_stats(const Device* device) noexcept;
+// Opt-in D3D12 CPU diagnostics cover calls on the enabling thread, for one device at a time.
+// Counters are cumulative until enabled again. Unsupported backends return available=false.
+void set_device_diagnostics_enabled(Device* device, bool enabled) noexcept;
+[[nodiscard]] DeviceDiagnostics get_device_diagnostics(Device* device) noexcept;
 [[nodiscard]] bool supports_texture_format(const Device* device, Format format, TextureUsage usage) noexcept;
 [[nodiscard]] uint32x2 get_drawable_extent(Device* device) noexcept;
 

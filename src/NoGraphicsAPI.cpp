@@ -3227,6 +3227,15 @@ DeviceMemoryStats get_device_memory_stats(const Device* device) noexcept
     return {};
 }
 
+void set_device_diagnostics_enabled(Device*, bool) noexcept
+{
+}
+
+DeviceDiagnostics get_device_diagnostics(Device*) noexcept
+{
+    return {};
+}
+
 const DeviceCaps& get_device_caps(const Device* device) noexcept
 {
     assert(device && "get_device_caps called with a null device");
