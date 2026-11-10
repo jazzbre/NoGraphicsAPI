@@ -1312,14 +1312,24 @@ namespace gpu {
 
     namespace {
 
+        // A storage texture that is also a color attachment rests in a layout that allows unordered access and moves to the
+        // render target layout for each render pass. Other storage textures are simultaneous-access and never change layout.
+        [[nodiscard]] D3D12_BARRIER_LAYOUT resting_texture_layout(TextureUsage usage) noexcept
+        {
+            const uint32 storage_attachment = static_cast<uint32>(TextureUsage::storage) | static_cast<uint32>(TextureUsage::color_attachment);
+            return (static_cast<uint32>(usage) & storage_attachment) == storage_attachment ? D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON : D3D12_BARRIER_LAYOUT_COMMON;
+        }
+
         [[nodiscard]] D3D12_RESOURCE_DESC1 make_texture_desc(const TextureDesc& desc, const FormatMapping& formats) noexcept
         {
             D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
             const uint32 usage = static_cast<uint32>(desc.usage);
             if ((usage & static_cast<uint32>(TextureUsage::storage)) != 0)
-                flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+                flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             if ((usage & static_cast<uint32>(TextureUsage::color_attachment)) != 0)
                 flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            else if ((usage & static_cast<uint32>(TextureUsage::storage)) != 0)
+                flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
             if ((usage & static_cast<uint32>(TextureUsage::depth_stencil_attachment)) != 0)
             {
                 flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
@@ -1421,7 +1431,7 @@ namespace gpu {
             heap.owner->heap,
             offset,
             &resource_desc,
-            D3D12_BARRIER_LAYOUT_COMMON,
+            resting_texture_layout(desc.usage),
             nullptr,
             0,
             nullptr,
@@ -2075,7 +2085,8 @@ namespace gpu {
             const bool entering = layout != D3D12_BARRIER_LAYOUT_COMMON;
             if ((static_cast<uint32>(commands.rendering_flags) & static_cast<uint32>(entering ? RenderingFlags::resuming : RenderingFlags::suspending)) != 0)
                 return;
-            if ((static_cast<uint32>(texture.desc.usage) & static_cast<uint32>(TextureUsage::storage)) != 0)
+            const D3D12_BARRIER_LAYOUT resting_layout = resting_texture_layout(texture.desc.usage);
+            if ((static_cast<uint32>(texture.desc.usage) & static_cast<uint32>(TextureUsage::storage)) != 0 && resting_layout == D3D12_BARRIER_LAYOUT_COMMON)
                 return;
             const D3D12_BARRIER_LAYOUT attachment_layout =
                 texture.formats.depth != DXGI_FORMAT_UNKNOWN ? D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE : D3D12_BARRIER_LAYOUT_RENDER_TARGET;
@@ -2085,8 +2096,8 @@ namespace gpu {
                 .SyncAfter = sync,
                 .AccessBefore = D3D12_BARRIER_ACCESS_COMMON,
                 .AccessAfter = access,
-                .LayoutBefore = entering ? D3D12_BARRIER_LAYOUT_COMMON : attachment_layout,
-                .LayoutAfter = layout,
+                .LayoutBefore = entering ? resting_layout : attachment_layout,
+                .LayoutAfter = entering ? layout : resting_layout,
                 .pResource = texture.resource,
                 .Subresources = { .IndexOrFirstMipLevel = 0xffffffffu },
             };
