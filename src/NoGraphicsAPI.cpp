@@ -1725,6 +1725,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
 
     Candidate selected{};
     bool has_selected = false;
+    const char* requested = getenv("NGA_GPU");
     for (uint32 index = 0; index < physical_device_count; ++index)
     {
         const VkPhysicalDevice physical_device = physical_devices[index];
@@ -1734,6 +1735,10 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             continue;
         if (error != Error::none)
             return fail_device_creation(state, error);
+        if (requested && !strstr(candidate.properties.deviceName, requested))
+        {
+            continue;
+        }
         if (!has_selected || candidate.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
         {
             selected = candidate;

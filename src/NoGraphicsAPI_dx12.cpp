@@ -686,6 +686,7 @@ namespace gpu {
             if (FAILED(state.device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shader_model, sizeof(shader_model))) ||
                 shader_model.HighestShaderModel < D3D_SHADER_MODEL_6_6)
             {
+                fprintf(stderr, "NoGraphicsAPI requires Shader Model 6.6.\n");
                 return Error::unsupported;
             }
             D3D12_FEATURE_DATA_D3D12_OPTIONS12 options12{};
@@ -816,6 +817,11 @@ namespace gpu {
         if (FAILED(result))
             return fail_device_creation(state, error_from_hresult(result));
 
+        char requested[512]{};
+        if (GetEnvironmentVariableA("NGA_GPU", requested, sizeof(requested)) >= sizeof(requested))
+        {
+            return fail_device_creation(state, Error::unsupported);
+        }
         for (uint32 index = 0;; ++index)
         {
             IDXGIAdapter4* adapter = nullptr;
@@ -823,10 +829,10 @@ namespace gpu {
                 break;
             DXGI_ADAPTER_DESC3 adapter_desc{};
             if (SUCCEEDED(adapter->GetDesc3(&adapter_desc)) && (adapter_desc.Flags & DXGI_ADAPTER_FLAG3_SOFTWARE) == 0 &&
-                SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&state->device))))
+                WideCharToMultiByte(CP_UTF8, 0, adapter_desc.Description, -1, state->device_name, sizeof(state->device_name), nullptr, nullptr) &&
+                strstr(state->device_name, requested) && SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&state->device))))
             {
                 state->adapter = adapter;
-                WideCharToMultiByte(CP_UTF8, 0, adapter_desc.Description, -1, state->device_name, sizeof(state->device_name) - 1, nullptr, nullptr);
                 break;
             }
             release(adapter);
@@ -856,7 +862,10 @@ namespace gpu {
 
         const Error error = create_device_objects(*state, desc);
         if (error != Error::none)
+        {
+            fprintf(stderr, "D3D12 initialization failed on %s\n", state->device_name);
             return fail_device_creation(state, error);
+        }
 
         D3D12_FEATURE_DATA_D3D12_OPTIONS4 native16{};
         state->device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &native16, sizeof(native16));

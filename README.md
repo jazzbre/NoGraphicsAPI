@@ -1,5 +1,7 @@
 # NoGraphicsAPI
 
+Set `NGA_GPU` to a case-sensitive substring of the adapter name, such as `RTX 2080` or `Intel`, to restrict device selection. Unset it for automatic selection. Device creation fails if no matching device can initialize.
+
 NoGraphicsAPI is an experimental C++20 graphics library implementing the ideas in Sebastian Aaltonen's
 [*No Graphics API*](https://www.sebastianaaltonen.com/blog/no-graphics-api) with Vulkan 1.4 and Slang.
 
