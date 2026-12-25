@@ -32,12 +32,15 @@ namespace gpu {
         constexpr uint32 max_swapchain_images = 8;
         constexpr uint32 gpu_allocation_alignment = 16;
         constexpr uint32 root_constant_count = 64; // 64 DWORDs is the whole D3D12 root signature budget.
+        constexpr uint32 table_constant_count = 60; // Two descriptor tables leave 15 whole uint4 vectors.
         constexpr uint64 max_push_data_size = root_constant_count * sizeof(uint32);
 
         // Encoded GPU address layout. Heap ids start at one so a null GpuRange stays null.
         constexpr uint32 gpu_address_offset_bits = 40;
         constexpr uint64 gpu_address_offset_mask = (uint64{ 1 } << gpu_address_offset_bits) - 1;
-        constexpr uint32 max_heap_id = (1u << 24) - 1;
+        // Table shaders distinguish upload SRVs from device UAVs without another descriptor lookup.
+        constexpr uint32 upload_heap_bit = 1u << 23;
+        constexpr uint32 max_heap_id = upload_heap_bit - 1;
 
         // Application descriptors occupy the front of the device heap so shader index zero is the
         // first descriptor the application writes. Internal linear-heap views sit above them at
@@ -532,6 +535,7 @@ namespace gpu {
         bool rtv_slots[256]{};
         bool dsv_slots[256]{};
         bool unrestricted_texture_copy_pitch = false;
+        bool independent_stencil = false;
 
         detail::GpuHeapRecord** heaps = nullptr; // Indexed by heap id; slot zero stays null.
         uint32 heap_capacity = 0;
@@ -576,7 +580,7 @@ namespace gpu {
                 heaps = grown;
                 heap_capacity = capacity;
             }
-            assert(heap_count <= max_heap_id && "exhausted the 24-bit GPU pointer heap id space");
+            assert(heap_count <= max_heap_id && "exhausted the GPU pointer heap id space");
             const uint32 id = heap_count++;
             heaps[id] = record;
             available_heap_id = heap_count;
@@ -587,7 +591,7 @@ namespace gpu {
         [[nodiscard]] detail::GpuHeapRecord* find_heap(uint64 address) const noexcept
         {
             AcquireSRWLockShared(&resource_lock);
-            const uint32 id = static_cast<uint32>(address >> gpu_address_offset_bits);
+            const uint32 id = static_cast<uint32>(address >> gpu_address_offset_bits) & max_heap_id;
             assert(id != 0 && id < heap_count && "GPU pointer does not belong to this device");
             detail::GpuHeapRecord* record = heaps[id];
             assert(record && "GPU pointer refers to a destroyed heap");
@@ -636,6 +640,54 @@ namespace gpu {
             return { .heap = heap, .offset = offset };
         }
 
+        HRESULT create_buffer(Device& device, const D3D12_HEAP_PROPERTIES& properties, const D3D12_RESOURCE_DESC1& desc, ID3D12Resource** resource) noexcept
+        {
+            if (device.caps.descriptor_tables)
+            {
+                const D3D12_RESOURCE_STATES initial = properties.Type == D3D12_HEAP_TYPE_UPLOAD     ? D3D12_RESOURCE_STATE_GENERIC_READ
+                                                      : properties.Type == D3D12_HEAP_TYPE_READBACK ? D3D12_RESOURCE_STATE_COPY_DEST
+                                                                                                    : D3D12_RESOURCE_STATE_COMMON;
+                return device.device->CreateCommittedResource2(&properties, D3D12_HEAP_FLAG_NONE, &desc, initial, nullptr, nullptr, IID_PPV_ARGS(resource));
+            }
+            return device.device->CreateCommittedResource3(
+                &properties,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                nullptr,
+                nullptr,
+                0,
+                nullptr,
+                IID_PPV_ARGS(resource)
+            );
+        }
+
+        void transition(CommandBuffer& commands, ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept
+        {
+            const D3D12_RESOURCE_BARRIER change{
+                .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                .Transition = { resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after },
+            };
+            commands.list->ResourceBarrier(1, &change);
+        }
+
+        // Upload and readback heaps keep fixed states. Default buffers use UAVs for both reads and writes.
+        void buffer_access(CommandBuffer& commands, DecodedRange range, D3D12_RESOURCE_STATES access, bool entering) noexcept
+        {
+            if (commands.state->caps.descriptor_tables && commands.pool->queue->type != D3D12_COMMAND_LIST_TYPE_COPY &&
+                range.heap->memory == MemoryType::gpu_only)
+            {
+                const D3D12_RESOURCE_STATES shader = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                transition(commands, range.heap->resource, entering ? shader : access, entering ? access : shader);
+            }
+        }
+
+        D3D12_RESOURCE_STATES texture_state(TextureUsage usage) noexcept
+        {
+            return (static_cast<uint32>(usage) & static_cast<uint32>(TextureUsage::storage)) != 0 ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                                                                                                  : D3D12_RESOURCE_STATE_COMMON;
+        }
+
         void write_linear_heap_descriptors(Device& device, detail::GpuHeapRecord& record) noexcept
         {
             // A raw buffer view addresses 4-byte elements over the whole allocation, matching
@@ -675,7 +727,6 @@ namespace gpu {
 
         [[nodiscard]] Error create_device_objects(Device& state, const DeviceDesc& desc) noexcept
         {
-            // Feature floor for the modern binding model. Older devices are rejected rather than emulated.
             D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
             if (FAILED(state.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) ||
                 options.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3)
@@ -684,21 +735,17 @@ namespace gpu {
             }
             D3D12_FEATURE_DATA_SHADER_MODEL shader_model{ .HighestShaderModel = D3D_SHADER_MODEL_6_6 };
             if (FAILED(state.device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shader_model, sizeof(shader_model))) ||
-                shader_model.HighestShaderModel < D3D_SHADER_MODEL_6_6)
+                shader_model.HighestShaderModel < D3D_SHADER_MODEL_6_5)
             {
-                fprintf(stderr, "NoGraphicsAPI requires Shader Model 6.6.\n");
+                fprintf(stderr, "NoGraphicsAPI requires Shader Model 6.5.\n");
                 return Error::unsupported;
             }
             D3D12_FEATURE_DATA_D3D12_OPTIONS12 options12{};
-            if (FAILED(state.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options12, sizeof(options12))) || !options12.EnhancedBarriersSupported)
-            {
-                return Error::unsupported;
-            }
-
+            state.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options12, sizeof(options12));
+            state.caps.descriptor_tables = !options12.EnhancedBarriersSupported || shader_model.HighestShaderModel < D3D_SHADER_MODEL_6_6;
             D3D12_FEATURE_DATA_D3D12_OPTIONS14 options14{};
-            if (FAILED(state.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS14, &options14, sizeof(options14))) ||
-                !options14.IndependentFrontAndBackStencilRefMaskSupported)
-                return Error::unsupported;
+            state.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS14, &options14, sizeof(options14));
+            state.independent_stencil = options14.IndependentFrontAndBackStencilRefMaskSupported != FALSE;
             D3D12_FEATURE_DATA_D3D12_OPTIONS13 options13{};
             state.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &options13, sizeof(options13));
             state.unrestricted_texture_copy_pitch = options13.UnrestrictedBufferTextureCopyPitchSupported != FALSE;
@@ -730,20 +777,31 @@ namespace gpu {
                 return error;
             state.caps.timestamp_period_ns = 1000000000.0f / static_cast<float>(frequency);
 
-            // One root signature for every PSO: 64 root constants plus directly indexed heaps.
-            const D3D12_ROOT_PARAMETER1 root_parameter{
-                .ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                .Constants = { .ShaderRegister = 0, .RegisterSpace = 0, .Num32BitValues = root_constant_count },
-                .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL,
+            const bool tables = state.caps.descriptor_tables;
+            // Aliased ranges keep application textures and encoded buffer pointers at their native heap offsets.
+            const D3D12_DESCRIPTOR_RANGE_FLAGS flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+            const D3D12_DESCRIPTOR_RANGE1 resources[] = {
+                { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, resource_descriptor_capacity, 0, 0, flags, 0 },
+                { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, resource_descriptor_capacity, 0, 0, flags, 0 },
+                { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, internal_descriptor_base, 0, 1, flags, 0 },
+                { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, internal_descriptor_base, 0, 1, flags, 0 },
+            };
+            const D3D12_DESCRIPTOR_RANGE1 samplers{
+                D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, sampler_descriptor_capacity, 0, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 0
+            };
+            const D3D12_ROOT_PARAMETER1 parameters[] = {
+                { .ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = { 0, 0, tables ? table_constant_count : root_constant_count } },
+                { .ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = { 4, resources } },
+                { .ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = { 1, &samplers } },
             };
             const D3D12_VERSIONED_ROOT_SIGNATURE_DESC root_desc{
-        .Version = D3D_ROOT_SIGNATURE_VERSION_1_1,
-        .Desc_1_1 = {
-            .NumParameters = 1,
-            .pParameters = &root_parameter,
-            .Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
-        },
-    };
+                .Version = D3D_ROOT_SIGNATURE_VERSION_1_1,
+                .Desc_1_1 = {
+                    .NumParameters = tables ? 3u : 1u,
+                    .pParameters = parameters,
+                    .Flags = tables ? D3D12_ROOT_SIGNATURE_FLAG_NONE : D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                },
+            };
             ID3DBlob* root_blob = nullptr;
             ID3DBlob* root_error = nullptr;
             HRESULT result = D3D12SerializeVersionedRootSignature(&root_desc, &root_blob, &root_error);
@@ -876,7 +934,7 @@ namespace gpu {
             .general_queue_count = state->caps.general_queue_count,
             .compute_queue_count = state->caps.compute_queue_count,
             .copy_queue_count = state->caps.copy_queue_count,
-            .max_push_data_size = max_push_data_size,
+            .max_push_data_size = state->caps.descriptor_tables ? table_constant_count * sizeof(uint32) : max_push_data_size,
             .texture_heap_alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
             .texture_descriptor_size = state->resource_descriptor_size,
             .sampler_descriptor_size = state->sampler_descriptor_size,
@@ -885,6 +943,7 @@ namespace gpu {
             .texture_compression_bc = true,
             .texture_compression_astc = false,
             .storage_input_output16 = native16.Native16BitShaderOpsSupported != FALSE,
+            .descriptor_tables = state->caps.descriptor_tables,
         };
 
         state->window = static_cast<HWND>(desc.window);
@@ -1130,7 +1189,6 @@ namespace gpu {
         [[nodiscard]] GpuHeap allocate_linear_heap(Device& device, uint64 size, MemoryType memory) noexcept
         {
             D3D12_HEAP_TYPE heap_type = D3D12_HEAP_TYPE_DEFAULT;
-            D3D12_BARRIER_LAYOUT initial = D3D12_BARRIER_LAYOUT_UNDEFINED;
             switch (memory)
             {
             case MemoryType::cpu_visible: heap_type = D3D12_HEAP_TYPE_UPLOAD; break;
@@ -1138,7 +1196,6 @@ namespace gpu {
             case MemoryType::readback: heap_type = D3D12_HEAP_TYPE_READBACK; break;
             default: assert(false && "create_gpu_heap received an invalid memory type"); return {};
             }
-            (void)initial;
 
             const D3D12_HEAP_PROPERTIES properties{ .Type = heap_type };
             const D3D12_RESOURCE_DESC1 resource_desc{
@@ -1155,17 +1212,7 @@ namespace gpu {
             };
 
             detail::GpuHeapRecord* record = new detail::GpuHeapRecord{ .state = &device, .memory = memory, .size = size };
-            const HRESULT create_result = device.device->CreateCommittedResource3(
-                &properties,
-                D3D12_HEAP_FLAG_NONE,
-                &resource_desc,
-                D3D12_BARRIER_LAYOUT_UNDEFINED,
-                nullptr,
-                nullptr,
-                0,
-                nullptr,
-                IID_PPV_ARGS(&record->resource)
-            );
+            const HRESULT create_result = create_buffer(device, properties, resource_desc, &record->resource);
 #if !defined(NDEBUG)
             if (FAILED(create_result))
             {
@@ -1193,6 +1240,7 @@ namespace gpu {
             // Every linear heap is reachable from shaders through an adjacent SRV/UAV descriptor pair
             // whose index the shader derives from the heap id.
             record->heap_id = device.register_heap(record);
+            const uint32 shader_id = record->heap_id | (device.caps.descriptor_tables && memory == MemoryType::cpu_visible ? upload_heap_bit : 0u);
             record->shader_descriptor_index = internal_descriptor_base + (record->heap_id - 1) * 2;
             assert(record->shader_descriptor_index + 1 < resource_descriptor_capacity && "exhausted the internal descriptor region");
             write_linear_heap_descriptors(device, *record);
@@ -1201,7 +1249,7 @@ namespace gpu {
             return {
         .range = {
             .cpu = static_cast<byte*>(record->mapped),
-            .gpu = static_cast<byte*>(encode_gpu_ptr(record->heap_id, 0)),
+            .gpu = static_cast<byte*>(encode_gpu_ptr(shader_id, 0)),
             .size = size,
         },
         .owner = &record->owner,
@@ -1436,6 +1484,14 @@ namespace gpu {
         }
 
         Texture* texture = new Texture{ .state = device, .desc = desc, .formats = formats };
+        if (device->caps.descriptor_tables)
+        {
+            require_hr(
+                device->device
+                    ->CreatePlacedResource1(heap.owner->heap, offset, &resource_desc, texture_state(desc.usage), nullptr, IID_PPV_ARGS(&texture->resource))
+            );
+            return texture;
+        }
         require_hr(device->device->CreatePlacedResource2(
             heap.owner->heap,
             offset,
@@ -2094,6 +2150,14 @@ namespace gpu {
             const bool entering = layout != D3D12_BARRIER_LAYOUT_COMMON;
             if ((static_cast<uint32>(commands.rendering_flags) & static_cast<uint32>(entering ? RenderingFlags::resuming : RenderingFlags::suspending)) != 0)
                 return;
+            if (commands.state->caps.descriptor_tables)
+            {
+                const D3D12_RESOURCE_STATES resting = texture_state(texture.desc.usage);
+                const D3D12_RESOURCE_STATES target =
+                    texture.formats.depth != DXGI_FORMAT_UNKNOWN ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+                transition(commands, texture.resource, entering ? resting : target, entering ? target : resting);
+                return;
+            }
             const D3D12_BARRIER_LAYOUT resting_layout = resting_texture_layout(texture.desc.usage);
             if ((static_cast<uint32>(texture.desc.usage) & static_cast<uint32>(TextureUsage::storage)) != 0 && resting_layout == D3D12_BARRIER_LAYOUT_COMMON)
                 return;
@@ -2165,7 +2229,7 @@ namespace gpu {
                 return;
             assert(root.data && "root data span has a size but no data");
             assert(root.size % 4 == 0 && "root data size must be a multiple of four bytes");
-            assert(root.size <= max_push_data_size && "root data exceeds DeviceCaps::max_push_data_size");
+            assert(root.size <= commands.state->caps.max_push_data_size && "root data exceeds DeviceCaps::max_push_data_size");
             const uint32 word_count = static_cast<uint32>(root.size / 4);
             if (commands.bound_pso && commands.bound_pso->compute)
                 commands.list->SetComputeRoot32BitConstants(0, word_count, root.data, 0);
@@ -2269,7 +2333,21 @@ namespace gpu {
             context->list->SetDescriptorHeaps(2, heaps);
             context->list->SetComputeRootSignature(device->root_signature);
             if (pool->queue->type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+            {
                 context->list->SetGraphicsRootSignature(device->root_signature);
+            }
+            if (device->caps.descriptor_tables)
+            {
+                for (uint32 index = 0; index < 2; ++index)
+                {
+                    const D3D12_GPU_DESCRIPTOR_HANDLE start = heaps[index]->GetGPUDescriptorHandleForHeapStart();
+                    context->list->SetComputeRootDescriptorTable(index + 1, start);
+                    if (pool->queue->type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    {
+                        context->list->SetGraphicsRootDescriptorTable(index + 1, start);
+                    }
+                }
+            }
         }
         return context->commands;
     }
@@ -2326,7 +2404,11 @@ namespace gpu {
         assert(source.size <= destination.size && "copy_memory destination is smaller than the source");
         const DecodedRange from = decode_gpu_range(*commands->state, source);
         const DecodedRange to = decode_gpu_range(*commands->state, destination);
+        buffer_access(*commands, from, D3D12_RESOURCE_STATE_COPY_SOURCE, true);
+        buffer_access(*commands, to, D3D12_RESOURCE_STATE_COPY_DEST, true);
         commands->list->CopyBufferRegion(to.heap->resource, to.offset, from.heap->resource, from.offset, source.size);
+        buffer_access(*commands, from, D3D12_RESOURCE_STATE_COPY_SOURCE, false);
+        buffer_access(*commands, to, D3D12_RESOURCE_STATE_COPY_DEST, false);
     }
 
     namespace {
@@ -2350,17 +2432,7 @@ namespace gpu {
                 .SampleDesc = { .Count = 1 },
                 .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             };
-            require_hr(commands.state->device->CreateCommittedResource3(
-                &properties,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_BARRIER_LAYOUT_UNDEFINED,
-                nullptr,
-                nullptr,
-                0,
-                nullptr,
-                IID_PPV_ARGS(&scratch->resource)
-            ));
+            require_hr(create_buffer(*commands.state, properties, desc, &scratch->resource));
             // Previously recorded copies retain their scratch resources until the command context is destroyed.
             commands.context->texture_copy_scratch = scratch;
             AcquireSRWLockExclusive(&commands.state->resource_lock);
@@ -2371,6 +2443,13 @@ namespace gpu {
 
         void texture_copy_scratch_barrier(CommandBuffer& commands, ID3D12Resource* resource, bool prepare_write) noexcept
         {
+            if (commands.state->caps.descriptor_tables)
+            {
+                const D3D12_RESOURCE_STATES source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                const D3D12_RESOURCE_STATES dest = D3D12_RESOURCE_STATE_COPY_DEST;
+                transition(commands, resource, prepare_write ? source : dest, prepare_write ? dest : source);
+                return;
+            }
             const D3D12_BUFFER_BARRIER barrier{
                 .SyncBefore = D3D12_BARRIER_SYNC_COPY,
                 .SyncAfter = D3D12_BARRIER_SYNC_COPY,
@@ -2401,6 +2480,14 @@ namespace gpu {
                 memory.size >= (uint64(layers) * depth - 1) * slice_pitch + uint64(rows - 1) * row_pitch + row_bytes && "texture copy exceeds its memory range"
             );
 
+            const D3D12_RESOURCE_STATES buffer_state = upload ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST;
+            const D3D12_RESOURCE_STATES copying = upload ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE;
+            const D3D12_RESOURCE_STATES resting = texture_state(texture.desc.usage);
+            buffer_access(commands, range, buffer_state, true);
+            if (commands.state->caps.descriptor_tables)
+            {
+                transition(commands, texture.resource, resting, copying);
+            }
             const bool direct = commands.state->unrestricted_texture_copy_pitch ||
                                 (range.offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT == 0 && row_pitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0 &&
                                  (uint64(layers) * depth == 1 || slice_pitch % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT == 0));
@@ -2472,6 +2559,11 @@ namespace gpu {
                     }
                 }
             }
+            if (commands.state->caps.descriptor_tables)
+            {
+                transition(commands, texture.resource, copying, resting);
+            }
+            buffer_access(commands, range, buffer_state, false);
         }
 
     } // namespace
@@ -2491,6 +2583,15 @@ namespace gpu {
     void barrier(CommandBuffer* commands, Stage before, Access before_access, Stage after, Access after_access) noexcept
     {
         assert(commands && commands->recording && "barrier requires a recording command buffer");
+        if (commands->state->caps.descriptor_tables)
+        {
+            if (commands->pool->queue->type != D3D12_COMMAND_LIST_TYPE_COPY)
+            {
+                const D3D12_RESOURCE_BARRIER order{ .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = { nullptr } };
+                commands->list->ResourceBarrier(1, &order);
+            }
+            return;
+        }
         // NoGraphicsAPI exposes no resource lists, so every explicit barrier is a global barrier.
         const D3D12_BARRIER_SYNC sync_before = map_sync(before);
         const D3D12_BARRIER_SYNC sync_after = map_sync(after);
@@ -2676,12 +2777,30 @@ namespace gpu {
         commands->list->RSSetScissorRects(1, &value);
     }
 
+    void set_storage_texture_sampled(CommandBuffer* commands, Texture* texture, bool sampled) noexcept
+    {
+        if (commands->state->caps.descriptor_tables)
+        {
+            const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            const D3D12_RESOURCE_STATES write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            transition(*commands, texture->resource, sampled ? write : read, sampled ? read : write);
+        }
+    }
+
     void set_depth_stencil(CommandBuffer* commands, const DepthStencilState& state) noexcept
     {
         assert(commands && commands->recording && "set_depth_stencil requires a recording command buffer");
         // D3D12 bakes depth-stencil state into the PSO, so it is resolved when a PSO is bound.
         commands->depth_stencil = state;
-        commands->list->OMSetFrontAndBackStencilRef(state.front.reference, state.back.reference);
+        if (commands->state->independent_stencil)
+        {
+            commands->list->OMSetFrontAndBackStencilRef(state.front.reference, state.back.reference);
+        }
+        else
+        {
+            assert(!state.stencil_test || state.front.reference == state.back.reference);
+            commands->list->OMSetStencilRef(state.front.reference);
+        }
         commands->depth_stencil.front.reference = 0;
         commands->depth_stencil.back.reference = 0;
     }
@@ -2791,7 +2910,9 @@ namespace gpu {
             if (type != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)
                 resolve_graphics_pipeline(commands);
             emit_root_data(commands, root);
+            buffer_access(commands, range, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, true);
             commands.list->ExecuteIndirect(signature, command_count, range.heap->resource, range.offset, nullptr, 0);
+            buffer_access(commands, range, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, false);
         }
 
     } // namespace

@@ -201,8 +201,13 @@ See [third-party notices](THIRD_PARTY_NOTICES.md) for bundled assets and depende
 
 ## D3D12 backend
 
-On Windows, select `-DNOGRAPHICSAPI_BACKEND=d3d12`. The backend requires Shader Model 6.6,
-resource binding tier 3, enhanced barriers, and independent front/back stencil references.
+On Windows, select `-DNOGRAPHICSAPI_BACKEND=d3d12`. The backend requires resource binding tier 3 and Shader Model 6.5 or later.
+Devices supporting Shader Model 6.6 and enhanced barriers use directly indexed heaps. Otherwise `DeviceCaps::descriptor_tables` is true.
+For those devices compile DXIL with `-profile sm_6_5 -DNGA_D3D12=1 -DNGA_D3D12_TABLES=1`. Limit root data to 240 bytes.
+Space 0 contains the internal buffer arrays and samplers. Declare texture SRVs and UAVs in space 1 using heap indices as register offsets.
+Pair `set_storage_texture_sampled(commands, texture, true)` with `false` around sampling a storage texture on a general queue.
+Use identical front and back stencil references on hardware without independent stencil reference support.
+`GPU_PTR(T)` accepts either upload or device memory. For wave-uniform heap indices, `GPU_UPLOAD_PTR(T)` and `GPU_LOCAL_PTR(T)` specialize reads for cpu_visible and gpu_only memory.
 `Format::s8_uint` is unsupported; query `supports_texture_format()` before choosing it.
 Shared shaders use `GPU_PTR(T)` and `NGA_ROOT` with `NGA_D3D12` defined, preserving the C++ root layout.
 

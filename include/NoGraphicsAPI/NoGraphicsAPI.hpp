@@ -487,6 +487,7 @@ struct DeviceCaps
     bool texture_compression_bc = false;
     bool texture_compression_astc = false;
     bool storage_input_output16 = false;
+    bool descriptor_tables = false;
 };
 
 // Windowed device creation/destruction, drawable queries, acquire, and presentation stay on the window's message-pump thread.
@@ -794,6 +795,8 @@ void copy_memory(CommandBuffer* commands, GpuRange source, GpuRange destination)
 void copy_memory_to_texture(CommandBuffer* commands, GpuRange source, Texture* destination, const TextureCopyDesc& copy = {}) noexcept;
 void copy_texture_to_memory(CommandBuffer* commands, Texture* source, GpuRange destination, const TextureCopyDesc& copy = {}) noexcept;
 
+// Pair true/false around sampling a storage texture on a general queue. Ordinary stage barriers still apply.
+void set_storage_texture_sampled(CommandBuffer* commands, Texture* texture, bool sampled) noexcept;
 void barrier(CommandBuffer* commands, Stage before, Access before_access, Stage after, Access after_access) noexcept;
 
 // Up to DeviceDesc::timestamp_query_count markers per command buffer. stage must map to a single GPU pipeline stage.

@@ -3675,6 +3675,10 @@ void copy_texture_to_memory(CommandBuffer* commands, Texture* source, GpuRange d
     commands->state->fn.cmd_copy_image_to_memory(commands->command_buffer, &info);
 }
 
+void set_storage_texture_sampled(CommandBuffer*, Texture*, bool) noexcept
+{
+}
+
 void barrier(CommandBuffer* commands, Stage before, Access before_access, Stage after, Access after_access) noexcept
 {
     assert(commands);
